@@ -1,5 +1,5 @@
-fastapi==0.165.0
+fastapi==0.165.1
 Jinja2==3.1.6
 PyYAML==6.0.4
-uvicorn==0.54.0
+uvicorn==0.55.0
 websockets==17.4
