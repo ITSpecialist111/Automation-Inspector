@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.3.0 - 2026-12-06
+
+### Added
+
+- Support Home Assistant `target.exclude` blocks across dependency extraction, WebSocket target resolution, and the **Targets** panel. Excluded entities, devices, areas, floors, and labels are subtracted from resolved targets instead of being flagged as active dependencies, while exclude-only targets, nested `exclude` blocks, and missing excluded targets are reported as validation findings.
+- Add Home Assistant 2026.12 button and event compatibility checks: warn on deprecated `multi_press_end` / `multi_press_ongoing` event states and `multi_press_count` attributes (removed in 2027.5), and warn when `button.held`, `button.hold_ended`, `button.is_being_held`, or multi-press `button.pressed` steps target entities that cannot emit hold or multi-press events (such as stateless `button.*` or `input_button.*` entities).
+- Correlate active, non-ignored Home Assistant Repairs (`repairs/list_issues`) to matching automations and scripts so deprecation and configuration repairs appear alongside validation findings.
+- Surface Home Assistant 2026.12 trace enhancements in **Source & execution**, including retained `not_triggered` evaluation counts and clickable links to child automation/script runs (`child_id`).
+- Recognize `timer_list`, `ai_task`, `stt`, `tts`, and `wake_word` standard entity domains, `entity_name()` / `state_translated()` template functions, and device + entity registry display names when `friendly_name` is absent.
+
+### Changed
+
+- Update the container base image to `python:3.14.10-alpine3.24` and keep Dependabot Docker updates aligned with the Python 3.14 runtime series.
+- Update runtime dependencies: FastAPI 0.165.0, PyYAML 6.0.4, and websockets 17.4 (#51).
+- Update frontend and development tooling: Lucide icons 1.82.0, Playwright, axe-core for Playwright 4.14.1, AnyIO 4.16.0, HTTPX 0.29.0, mypy 2.4.1, pytest 9.2.0, Ruff 0.17.6, and types-PyYAML 6.0.12.20261122 (#51, #52).
+
+### Compatibility
+
+- Keep schema version 2 with additive fields (`home_assistant.active_repairs`, item `not_triggered_traces`, trace `child_runs`, and target `excluded_*` / `missing_excluded_*` fields), no new App options or permissions, and no Home Assistant writes.
+
 ## 1.2.4 - 2026-10-25
 
 ### Changed

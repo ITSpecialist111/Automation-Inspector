@@ -35,16 +35,16 @@ _Screenshots use synthetic demo data; no Home Assistant instance data is include
 
 - **Complete automation config** — reads each loaded automation through the canonical `automation/config` WebSocket API instead of relying on state attributes.
 - **Script inspection** — reads loaded scripts through Home Assistant and checks their dependencies, actions, compatibility, and traces alongside automations.
-- **Current target model** — understands entity, device, area, floor, and label targets, including Home Assistant's `all`/`none` entity selectors and entity registry IDs.
-- **Purpose-aware resolution** — filters resolved entities using the trigger, condition, or action target metadata Home Assistant itself publishes.
-- **Runtime-aware templates** — preserves templated target values as runtime-resolved metadata without reporting false missing entities.
+- **Current target model** — understands entity, device, area, floor, and label targets, including Home Assistant's `all`/`none` entity selectors, entity registry IDs, and `target.exclude` exclusions.
+- **Purpose-aware resolution** — filters resolved entities using the trigger, condition, or action target metadata Home Assistant itself publishes, and checks Home Assistant 2026.12 button hold and multi-press target capabilities.
+- **Runtime-aware templates** — preserves templated target values as runtime-resolved metadata without reporting false missing entities, and recognizes modern `entity_name()` and `state_translated()` helpers.
 - **Context-aware references** - parses Jinja without executing it, skips script field metadata, and distinguishes registered services from explicit entity references.
 - **Configuration-bound ignores** - ignore individual dependency findings in this browser until their configuration or failure status changes, with a dedicated restore view.
 - **Missing references remain visible** — reports missing, disabled, unavailable, and unknown entities instead of silently discarding them.
 - **Unloaded automation detection** — safely scans read-only `automations.yaml` so invalid UI-managed automations do not disappear from the report.
-- **Native validation** — sends triggers, conditions, and actions through Home Assistant's `validate_config` command.
-- **2026.7 migration checks** — identifies removed trigger/condition names and deprecated target behavior values with replacements.
-- **Trace diagnostics** — reports the latest stored execution failure and template errors.
+- **Native validation & Repairs** — sends triggers, conditions, and actions through Home Assistant's `validate_config` command and correlates active Home Assistant Repairs to affected automations and scripts.
+- **2026.7–2026.12 migration checks** — identifies removed trigger/condition names, deprecated target behavior values, and deprecated button event types/attributes with replacements.
+- **Trace diagnostics** — reports the latest stored execution failure, template errors, retained `not_triggered` evaluation counts, and child script/automation trace links.
 - **Resilient snapshots** — coalesces concurrent refreshes and preserves last-known-good data if Home Assistant is temporarily unavailable.
 - **Safe dashboard** — uses DOM construction rather than HTML injection, a nonce-based Content Security Policy, no external scripts, responsive layouts, and accessible controls.
 - **Ingress-only by default** — the App manifest no longer publishes port 1234 to the local network.

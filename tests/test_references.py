@@ -315,3 +315,50 @@ def test_explicit_entity_fields_match_case_insensitively_without_fragments() -> 
         "light.kitchen": {"explicit"},
         "light.living_room": {"explicit"},
     }
+
+
+def test_target_exclude_blocks_are_parsed_without_adding_positive_dependencies() -> None:
+    config = {
+        "actions": [
+            {
+                "action": "light.turn_off",
+                "target": {
+                    "floor_id": "ground_floor",
+                    "entity_id": ["light.hallway", "light.broken_lamp"],
+                    "exclude": {
+                        "area_id": "kitchen",
+                        "entity_id": ["light.broken_lamp", "light.retired"],
+                        "label_id": "{{ runtime_excluded_label }}",
+                    },
+                },
+            }
+        ],
+        "conditions": [
+            {
+                "condition": "template",
+                "value_template": (
+                    "{{ entity_name('timer_list.kitchen_satellite') }} "
+                    "{{ state_translated('ai_task.local_assistant') }}"
+                ),
+            }
+        ],
+    }
+
+    uses = iter_target_uses(config)
+    references = collect_entity_references(config, set())
+
+    assert len(uses) == 1
+    assert uses[0].target == {
+        "entity_id": ["light.broken_lamp", "light.hallway"],
+        "floor_id": ["ground_floor"],
+    }
+    assert uses[0].exclude_target == {
+        "area_id": ["kitchen"],
+        "entity_id": ["light.broken_lamp", "light.retired"],
+    }
+    assert uses[0].exclude_dynamic_target == {"label_id": ["{{ runtime_excluded_label }}"]}
+    assert references == {
+        "ai_task.local_assistant": {"template"},
+        "light.hallway": {"action_target", "explicit"},
+        "timer_list.kitchen_satellite": {"template"},
+    }

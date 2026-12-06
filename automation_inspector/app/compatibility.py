@@ -2,10 +2,32 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+from app.references import _runtime_config
 
 RELEASE_NOTES_URL = (
     "https://www.home-assistant.io/blog/2026/07/01/release-20267/#backward-incompatible-changes"
+)
+HA_2026_12_RELEASE_URL = "https://www.home-assistant.io/blog/2026/12/02/release-202612/"
+TARGET_EXCLUDE_DOCS_URL = "https://www.home-assistant.io/docs/automation/targets/#excluding-targets"
+TARGET_SELECTOR_KEYS = ("entity_id", "device_id", "area_id", "floor_id", "label_id")
+
+DEPRECATED_BUTTON_EVENT_TYPES = {
+    "multi_press_end": "multi_press",
+    "multi_press_ongoing": "multi_press",
+}
+TEMPLATE_MULTI_PRESS_COUNT_RE = re.compile(
+    r"""(?:is_state_attr|state_attr)\s*\(\s*['"]event\.[a-z0-9_]+['"]\s*,\s*['"]multi_press_count['"]"""
+    r"""|states\.event\.[a-z0-9_]+\.attributes\.multi_press_count\b"""
+    r"""|states\[['"]event\.[a-z0-9_]+['"]\]\.attributes\[['"]multi_press_count['"]\]""",
+    re.IGNORECASE,
+)
+TEMPLATE_DEPRECATED_BUTTON_EVENT_RE = re.compile(
+    r"""is_state_attr\s*\(\s*['"]event\.[a-z0-9_]+['"]\s*,\s*['"]event_type['"]\s*,\s*"""
+    r"""['"](multi_press_end|multi_press_ongoing)['"]""",
+    re.IGNORECASE,
 )
 
 TRIGGER_RENAMES = {
@@ -136,7 +158,121 @@ def inspect_compatibility(config: dict[str, Any]) -> list[dict[str, Any]]:
                 docs_url="https://www.home-assistant.io/docs/automation/action/",
             )
 
+        raw_target = value.get("target")
+        if isinstance(raw_target, dict) and "exclude" in raw_target:
+            raw_exclude = raw_target.get("exclude")
+            if isinstance(raw_exclude, dict) and "exclude" in raw_exclude:
+                add(
+                    code="nested_target_exclude",
+                    severity="error",
+                    path=_path(_path(current_path, "target"), "exclude"),
+                    message=(
+                        "Home Assistant does not allow nested 'exclude' blocks inside a target."
+                    ),
+                    current="exclude",
+                    replacement=None,
+                    docs_url=TARGET_EXCLUDE_DOCS_URL,
+                )
+            has_positive_selector = False
+            for selector_key in TARGET_SELECTOR_KEYS:
+                raw_val = raw_target.get(selector_key)
+                values = raw_val if isinstance(raw_val, list) else [raw_val]
+                if any(
+                    isinstance(item, str) and item.strip() and item.strip().lower() != "none"
+                    for item in values
+                ):
+                    has_positive_selector = True
+                    break
+            if not has_positive_selector:
+                add(
+                    code="exclude_only_target",
+                    severity="warning",
+                    path=_path(current_path, "target"),
+                    message=(
+                        "Target contains only 'exclude' without any entity, device, area, floor, "
+                        "or label selector; Home Assistant matches no entities."
+                    ),
+                    current="exclude",
+                    replacement=None,
+                    docs_url=TARGET_EXCLUDE_DOCS_URL,
+                )
+
+        raw_entity_ids = value.get("entity_id")
+        entity_candidates = raw_entity_ids if isinstance(raw_entity_ids, list) else [raw_entity_ids]
+        targets_event_entity = any(
+            isinstance(ent, str) and ent.strip().lower().startswith("event.")
+            for ent in entity_candidates
+        )
+        attribute_name = value.get("attribute")
+        if attribute_name == "multi_press_count" and targets_event_entity:
+            add(
+                code="ha_2026_12_deprecated_button_attribute",
+                severity="warning",
+                path=_path(current_path, "attribute"),
+                message=(
+                    "Button event attribute 'multi_press_count' is deprecated in Home Assistant "
+                    "2026.12 (removed in 2027.5); use 'press_count' or a 'button.pressed' trigger."
+                ),
+                current="multi_press_count",
+                replacement="press_count",
+                docs_url=HA_2026_12_RELEASE_URL,
+            )
+
+        if attribute_name == "event_type" or targets_event_entity:
+            for state_key in ("to", "from", "state"):
+                raw_states = value.get(state_key)
+                candidates = raw_states if isinstance(raw_states, list) else [raw_states]
+                for candidate in candidates:
+                    if isinstance(candidate, str) and candidate in DEPRECATED_BUTTON_EVENT_TYPES:
+                        replacement = DEPRECATED_BUTTON_EVENT_TYPES[candidate]
+                        add(
+                            code="ha_2026_12_deprecated_button_event",
+                            severity="warning",
+                            path=_path(current_path, state_key),
+                            message=(
+                                f"Button event type '{candidate}' is deprecated in Home Assistant "
+                                f"2026.12 (removed in 2027.5); use '{replacement}' or a "
+                                "'button.pressed' trigger with 'press_count'."
+                            ),
+                            current=candidate,
+                            replacement=replacement,
+                            docs_url=HA_2026_12_RELEASE_URL,
+                        )
+
         for key, child in value.items():
+            if str(key) == "description":
+                continue
+            if isinstance(child, str) and ("{{" in child or "{%" in child):
+                if TEMPLATE_MULTI_PRESS_COUNT_RE.search(child):
+                    add(
+                        code="ha_2026_12_deprecated_button_attribute",
+                        severity="warning",
+                        path=_path(current_path, str(key)),
+                        message=(
+                            "Button event attribute 'multi_press_count' is deprecated in "
+                            "Home Assistant 2026.12 (removed in 2027.5); use 'press_count' or a "
+                            "'button.pressed' trigger."
+                        ),
+                        current="multi_press_count",
+                        replacement="press_count",
+                        docs_url=HA_2026_12_RELEASE_URL,
+                    )
+                for match in TEMPLATE_DEPRECATED_BUTTON_EVENT_RE.finditer(child):
+                    current_event = match.group(1).lower()
+                    replacement = DEPRECATED_BUTTON_EVENT_TYPES[current_event]
+                    add(
+                        code="ha_2026_12_deprecated_button_event",
+                        severity="warning",
+                        path=_path(current_path, str(key)),
+                        message=(
+                            f"Button event type '{current_event}' is deprecated in "
+                            f"Home Assistant 2026.12 (removed in 2027.5); use '{replacement}' "
+                            "or a 'button.pressed' trigger with 'press_count'."
+                        ),
+                        current=current_event,
+                        replacement=replacement,
+                        docs_url=HA_2026_12_RELEASE_URL,
+                    )
             walk(child, _path(current_path, str(key)))
 
     for singular, plural in (
@@ -155,7 +291,7 @@ def inspect_compatibility(config: dict[str, Any]) -> list[dict[str, Any]]:
                 docs_url="https://www.home-assistant.io/docs/automation/yaml/",
             )
 
-    walk(config, "$")
+    walk(_runtime_config(config), "$")
     unique: dict[tuple[str, str, str | None], dict[str, Any]] = {}
     for finding in findings:
         unique[(finding["code"], finding["path"], finding["current"])] = finding

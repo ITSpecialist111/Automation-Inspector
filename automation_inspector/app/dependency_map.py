@@ -15,6 +15,8 @@ from app.automation_file import FileAutomation, scan_automations_file
 from app.compatibility import inspect_compatibility
 from app.ha_client import HomeAssistantClient, SourceSnapshot
 from app.references import (
+    ENTITY_ID_RE,
+    ENTITY_MATCH_ALL,
     ENTITY_REGISTRY_ID_RE,
     TargetUse,
     collect_entity_references,
@@ -173,6 +175,12 @@ def _target_findings(targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
         "missing_floors": "floor",
         "missing_labels": "label",
     }
+    excluded_labels = {
+        "missing_excluded_devices": "device",
+        "missing_excluded_areas": "area",
+        "missing_excluded_floors": "floor",
+        "missing_excluded_labels": "label",
+    }
     for target in targets:
         for field, label in labels.items():
             for missing in target.get(field, []):
@@ -185,6 +193,19 @@ def _target_findings(targets: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         "current": missing,
                         "replacement": None,
                         "docs_url": "https://www.home-assistant.io/docs/automation/",
+                    }
+                )
+        for field, label in excluded_labels.items():
+            for missing in target.get(field, []):
+                findings.append(
+                    {
+                        "code": "missing_excluded_target",
+                        "severity": "warning",
+                        "path": f"{target['path']}.exclude",
+                        "message": f"Excluded {label} target '{missing}' does not exist.",
+                        "current": missing,
+                        "replacement": None,
+                        "docs_url": "https://www.home-assistant.io/docs/automation/targets/#excluding-targets",
                     }
                 )
     return findings
@@ -209,6 +230,19 @@ def _latest_traces(traces: Iterable[dict[str, Any]]) -> dict[str, dict[str, Any]
     return latest
 
 
+def _not_triggered_counts(traces: Iterable[dict[str, Any]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for trace in traces:
+        if not trace.get("not_triggered"):
+            continue
+        domain = str(trace.get("domain") or "automation")
+        item_id = trace.get("item_id")
+        if isinstance(item_id, str):
+            key = f"{domain}:{item_id}"
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 def _trace_info(
     domain: str,
     config_id: str | None,
@@ -220,6 +254,7 @@ def _trace_info(
         return None
     summary = latest[trace_key]
     template_errors: list[str] = []
+    child_runs: dict[tuple[str, str, str], dict[str, str]] = {}
     detail = details.get(trace_key)
     if isinstance(detail, dict):
         steps = detail.get("trace")
@@ -233,6 +268,21 @@ def _trace_info(
                     errors = element.get("template_errors")
                     if isinstance(errors, list):
                         template_errors.extend(str(error) for error in errors)
+                    child_id = element.get("child_id")
+                    if isinstance(child_id, dict):
+                        child_domain = child_id.get("domain")
+                        child_item = child_id.get("item_id")
+                        child_run = child_id.get("run_id")
+                        if (
+                            isinstance(child_domain, str)
+                            and isinstance(child_item, str)
+                            and isinstance(child_run, str)
+                        ):
+                            child_runs[(child_domain, child_item, child_run)] = {
+                                "domain": child_domain,
+                                "item_id": child_item,
+                                "run_id": child_run,
+                            }
     return {
         "run_id": summary.get("run_id"),
         "state": summary.get("state"),
@@ -240,6 +290,7 @@ def _trace_info(
         "error": summary.get("error"),
         "timestamp": summary.get("timestamp"),
         "template_errors": sorted(set(template_errors)),
+        "child_runs": list(child_runs.values()) if isinstance(detail, dict) else None,
     }
 
 
@@ -279,6 +330,39 @@ def _entity_status(
     return "missing", "missing"
 
 
+def _display_name(
+    attributes: Mapping[str, Any],
+    registry: Mapping[str, Any],
+    device_map: Mapping[str, dict[str, Any]],
+    fallback: str,
+) -> str:
+    friendly = attributes.get("friendly_name")
+    if isinstance(friendly, str) and friendly.strip():
+        return friendly
+    user_name = registry.get("name")
+    if (
+        isinstance(user_name, str)
+        and user_name.strip()
+        and registry.get("has_entity_name") is False
+    ):
+        return user_name.strip()
+    entity_name_raw = user_name or registry.get("original_name")
+    entity_name = entity_name_raw.strip() if isinstance(entity_name_raw, str) else ""
+    if registry.get("has_entity_name") is False:
+        return entity_name or fallback
+    device_id = registry.get("device_id")
+    device = device_map.get(str(device_id)) if isinstance(device_id, str) else None
+    device_name_raw = (device.get("name_by_user") or device.get("name")) if device else None
+    device_name = device_name_raw.strip() if isinstance(device_name_raw, str) else ""
+    if device_name and entity_name:
+        if entity_name.lower().startswith(device_name.lower()):
+            return entity_name
+        return f"{device_name} {entity_name}"
+    if device_name and "name" in registry and registry.get("name") is None and not entity_name:
+        return device_name
+    return entity_name or fallback
+
+
 def _target_rows(
     configs: list[tuple[str, dict[str, Any]]],
     snapshot: SourceSnapshot,
@@ -291,6 +375,9 @@ def _target_rows(
     for source_key, config in configs:
         for use in iter_target_uses(config):
             resolution = snapshot.target_resolutions.get(use.key, {})
+            exclude_resolution = (
+                snapshot.exclude_resolutions.get(use.exclude_key, {}) if use.exclude_target else {}
+            )
             direct_entities = set(use.target.get("entity_id", []))
             # Unknown registry IDs stay visible as missing references because Home
             # Assistant rejects them.
@@ -298,6 +385,15 @@ def _target_rows(
                 registry_ids.get(registry_id, registry_id)
                 for registry_id in use.entity_registry_ids
             )
+            excluded_direct = set(use.exclude_target.get("entity_id", []))
+            excluded_direct.update(
+                registry_ids.get(registry_id, registry_id)
+                for registry_id in use.exclude_entity_registry_ids
+            )
+            excluded_entities = sorted(
+                _as_set(exclude_resolution.get("referenced_entities")) | excluded_direct
+            )
+            excluded_set = set(excluded_entities)
             resolved_entities = _as_set(resolution.get("referenced_entities"))
             primary_entities = _as_set(resolution.get("primary_entities"))
             description = _description_for(snapshot, use)
@@ -306,25 +402,29 @@ def _target_rows(
                 "primary_entities_only", True
             )
             matched_entities: list[str] = []
-            for entity_id in sorted(resolved_entities | direct_entities):
-                direct = entity_id in direct_entities
-                if (
-                    not direct
-                    and primary_only
-                    and "primary_entities" in resolution
-                    and entity_id not in primary_entities
-                ):
-                    continue
-                if direct or _matches_target(
-                    entity_id=entity_id,
-                    direct=False,
-                    use=use,
-                    snapshot=snapshot,
-                    state_map=state_map,
-                    registry_map=registry_map,
-                ):
-                    references.setdefault(entity_id, set()).add(f"{use.kind}_target")
-                    matched_entities.append(entity_id)
+            if use.exclude_entity_match != ENTITY_MATCH_ALL:
+                for entity_id in sorted((resolved_entities | direct_entities) - excluded_set):
+                    direct = entity_id in direct_entities
+                    if (
+                        not direct
+                        and primary_only
+                        and "primary_entities" in resolution
+                        and entity_id not in primary_entities
+                    ):
+                        continue
+                    if direct or _matches_target(
+                        entity_id=entity_id,
+                        direct=False,
+                        use=use,
+                        snapshot=snapshot,
+                        state_map=state_map,
+                        registry_map=registry_map,
+                    ):
+                        sources = references.setdefault(entity_id, set())
+                        sources.add(f"{use.kind}_target")
+                        if direct and entity_id in set(use.target.get("entity_id", [])):
+                            sources.add("explicit")
+                        matched_entities.append(entity_id)
             targets.append(
                 {
                     "path": use.path,
@@ -337,15 +437,231 @@ def _target_rows(
                     "label_ids": use.target.get("label_id", []),
                     "entity_match": use.entity_match,
                     "dynamic_target": use.dynamic_target,
-                    "runtime_resolved": bool(use.dynamic_target),
+                    "runtime_resolved": bool(use.dynamic_target or use.exclude_dynamic_target),
+                    "excluded_entity_ids": excluded_entities,
+                    "excluded_device_ids": use.exclude_target.get("device_id", []),
+                    "excluded_area_ids": use.exclude_target.get("area_id", []),
+                    "excluded_floor_ids": use.exclude_target.get("floor_id", []),
+                    "excluded_label_ids": use.exclude_target.get("label_id", []),
+                    "excluded_entity_match": use.exclude_entity_match,
+                    "dynamic_exclude_target": use.exclude_dynamic_target,
                     "missing_devices": sorted(_as_set(resolution.get("missing_devices"))),
                     "missing_areas": sorted(_as_set(resolution.get("missing_areas"))),
                     "missing_floors": sorted(_as_set(resolution.get("missing_floors"))),
                     "missing_labels": sorted(_as_set(resolution.get("missing_labels"))),
+                    "missing_excluded_devices": sorted(
+                        _as_set(exclude_resolution.get("missing_devices"))
+                    ),
+                    "missing_excluded_areas": sorted(
+                        _as_set(exclude_resolution.get("missing_areas"))
+                    ),
+                    "missing_excluded_floors": sorted(
+                        _as_set(exclude_resolution.get("missing_floors"))
+                    ),
+                    "missing_excluded_labels": sorted(
+                        _as_set(exclude_resolution.get("missing_labels"))
+                    ),
                     "source": source_key,
                 }
             )
     return targets
+
+
+def _resolve_path(config: Any, dotted_path: str) -> Any:
+    current = config
+    if not dotted_path.startswith("$"):
+        return None
+    remainder = dotted_path[1:]
+    while remainder:
+        if remainder.startswith("."):
+            remainder = remainder[1:]
+            end = len(remainder)
+            for idx, ch in enumerate(remainder):
+                if ch in ".[":
+                    end = idx
+                    break
+            key = remainder[:end]
+            remainder = remainder[end:]
+            if not isinstance(current, dict) or key not in current:
+                return None
+            current = current[key]
+        elif remainder.startswith("["):
+            close = remainder.find("]")
+            if close == -1:
+                return None
+            try:
+                index = int(remainder[1:close])
+            except ValueError:
+                return None
+            remainder = remainder[close + 1 :]
+            if not isinstance(current, list) or not (0 <= index < len(current)):
+                return None
+            current = current[index]
+        else:
+            return None
+    return current
+
+
+def _entity_supports_button_step(
+    entity_id: str,
+    component: str,
+    press_count: int,
+    state_map: Mapping[str, dict[str, Any]],
+) -> bool:
+    domain = entity_id.split(".", 1)[0]
+    state = state_map.get(entity_id, {})
+    attrs = state.get("attributes", {})
+    event_types = attrs.get("event_types") if isinstance(attrs, dict) else None
+    if component == "button.pressed" and press_count <= 1:
+        if domain in {"button", "input_button"}:
+            return True
+        if domain != "event":
+            return False
+        if isinstance(attrs, dict) and attrs.get("device_class") not in (None, "button"):
+            return False
+        if not isinstance(event_types, list) or not event_types:
+            return True
+        declared_single = {str(item) for item in event_types}
+        return bool(declared_single & {"single_press", "press_end", "press_start"})
+    if domain != "event":
+        return False
+    if isinstance(attrs, dict) and attrs.get("device_class") not in (None, "button"):
+        return False
+    if not isinstance(event_types, list) or not event_types:
+        return True
+    declared = {str(item) for item in event_types}
+    if component == "button.pressed":
+        return "multi_press" in declared
+    if component == "button.held":
+        return bool(declared & {"long_press_start", "long_press_end"})
+    if component in {"button.hold_ended", "button.is_being_held"}:
+        return {"long_press_start", "long_press_end"} <= declared
+    return True
+
+
+def _button_capability_findings(
+    configs: list[tuple[str, dict[str, Any]]],
+    targets: list[dict[str, Any]],
+    state_map: Mapping[str, dict[str, Any]],
+    registry_map: Mapping[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    config_by_source = dict(configs)
+    findings: list[dict[str, Any]] = []
+    button_components = {
+        "button.pressed",
+        "button.held",
+        "button.hold_ended",
+        "button.is_being_held",
+    }
+    for target in targets:
+        component = target.get("component")
+        if component not in button_components:
+            continue
+        if target.get("dynamic_target") or target.get("entity_match") == ENTITY_MATCH_ALL:
+            continue
+        entity_ids: list[str] = target.get("entity_ids", [])
+        if not entity_ids:
+            continue
+        if not all(eid in state_map or eid in registry_map for eid in entity_ids):
+            continue
+        owner_path = str(target["path"]).removesuffix(".target")
+        owner = _resolve_path(config_by_source.get(str(target.get("source")), {}), owner_path)
+        options = owner.get("options") if isinstance(owner, dict) else None
+        raw_press_count = options.get("press_count", 1) if isinstance(options, dict) else 1
+        try:
+            press_count = int(raw_press_count)
+        except (TypeError, ValueError):
+            press_count = 1
+        if any(
+            _entity_supports_button_step(eid, str(component), press_count, state_map)
+            for eid in entity_ids
+        ):
+            continue
+        if component == "button.pressed" and press_count <= 1:
+            detail = "'button.pressed' requires a 'button', 'input_button', or 'event' entity"
+        elif component == "button.pressed":
+            detail = (
+                f"multi-press (press_count={press_count}) requires an 'event' button entity "
+                "declaring 'multi_press'"
+            )
+        else:
+            detail = (
+                f"'{component}' requires an 'event' button entity declaring hold events "
+                "('button.*' and 'input_button.*' entities only emit stateless single presses)"
+            )
+        findings.append(
+            {
+                "code": "incompatible_button_target",
+                "severity": "warning",
+                "path": str(target["path"]),
+                "message": (
+                    f"Targeted entities ({', '.join(entity_ids)}) cannot satisfy {detail}."
+                ),
+                "current": ", ".join(entity_ids),
+                "replacement": None,
+                "docs_url": "https://www.home-assistant.io/blog/2026/12/02/release-202612/",
+            }
+        )
+    return findings
+
+
+def _repair_findings(
+    domain: str,
+    entity_id: str | None,
+    config_id: str | None,
+    repair_issues: Iterable[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    if not entity_id and not config_id:
+        return findings
+    for issue in repair_issues:
+        if issue.get("ignored") is True:
+            continue
+        issue_domain = str(issue.get("domain") or "")
+        issue_id = str(issue.get("issue_id") or "")
+        placeholders = issue.get("translation_placeholders")
+        placeholder_entities: set[str] = set()
+        if isinstance(placeholders, dict):
+            for value in placeholders.values():
+                if isinstance(value, str):
+                    lowered = value.strip().lower()
+                    if ENTITY_ID_RE.fullmatch(lowered):
+                        placeholder_entities.add(lowered)
+                    else:
+                        placeholder_entities.update(ENTITY_ID_RE.findall(lowered))
+        if placeholder_entities:
+            matched = bool(entity_id and entity_id.lower() in placeholder_entities)
+        elif issue_domain == domain and issue_id:
+            lowered_id = issue_id.lower()
+            matched = False
+            if entity_id:
+                ent_lower = entity_id.lower()
+                matched = lowered_id == ent_lower or lowered_id.startswith(f"{ent_lower}_")
+            if not matched and config_id and len(config_id) >= 4:
+                cfg_lower = config_id.lower()
+                matched = lowered_id == cfg_lower or lowered_id == f"{domain}.{cfg_lower}"
+        else:
+            matched = False
+        if not matched:
+            continue
+        severity_raw = str(issue.get("severity") or "warning").lower()
+        severity = "error" if severity_raw in {"error", "critical"} else "warning"
+        breaks_in = issue.get("breaks_in_ha_version")
+        label = str(issue.get("translation_key") or issue_id or "repair_issue").replace("_", " ")
+        suffix = f" (breaks in Home Assistant {breaks_in})" if breaks_in else ""
+        learn_more = issue.get("learn_more_url")
+        findings.append(
+            {
+                "code": "ha_repair_issue",
+                "severity": severity,
+                "path": "$",
+                "message": f"Active Home Assistant Repair ({issue_domain}): {label}{suffix}.",
+                "current": issue_id or None,
+                "replacement": None,
+                "docs_url": learn_more if isinstance(learn_more, str) else None,
+            }
+        )
+    return findings
 
 
 def _entity_row(
@@ -354,6 +670,7 @@ def _entity_row(
     snapshot: SourceSnapshot,
     state_map: Mapping[str, dict[str, Any]],
     registry_map: Mapping[str, dict[str, Any]],
+    device_map: Mapping[str, dict[str, Any]],
 ) -> dict[str, Any]:
     entity_state = state_map.get(entity_id, {})
     entity_attributes = entity_state.get("attributes", {})
@@ -379,12 +696,7 @@ def _entity_row(
         "id": entity_id,
         "domain": entity_domain if separator else None,
         "kind": "service" if is_service else "entity",
-        "name": (
-            entity_attributes.get("friendly_name")
-            or registry.get("name")
-            or registry.get("original_name")
-            or fallback_name
-        ),
+        "name": _display_name(entity_attributes, registry, device_map, fallback_name),
         "state": value,
         "status": status,
         "ok": status == "ok",
@@ -394,29 +706,59 @@ def _entity_row(
     }
 
 
+def _keep_only_templates_in_targets(value: Any, in_target: bool = False) -> Any:
+    if isinstance(value, list):
+        items = [_keep_only_templates_in_targets(item, in_target) for item in value]
+        return [item for item in items if item is not None]
+    if isinstance(value, dict):
+        return {
+            k: _keep_only_templates_in_targets(v, in_target or str(k) == "target")
+            for k, v in value.items()
+        }
+    if in_target and isinstance(value, str):
+        return value if any(marker in value for marker in ("{{", "{%", "{#")) else None
+    return value
+
+
 def _dependency_analysis(
     configs: list[tuple[str, dict[str, Any]]],
     snapshot: SourceSnapshot,
     state_map: Mapping[str, dict[str, Any]],
     registry_map: Mapping[str, dict[str, Any]],
     registry_ids: Mapping[str, str],
+    device_map: Mapping[str, dict[str, Any]],
     known_domains: set[str],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Return one item's entity dependencies, target rows, and findings."""
     references: dict[str, set[str]] = {}
+    non_target_refs: dict[str, set[str]] = {}
     compatibility: list[dict[str, Any]] = []
     for source_key, config in configs:
         for entity_id, sources in collect_entity_references(config, known_domains).items():
             references.setdefault(entity_id, set()).update(sources)
+        for entity_id, sources in collect_entity_references(
+            _keep_only_templates_in_targets(config), known_domains
+        ).items():
+            non_target_refs.setdefault(entity_id, set()).update(sources)
         compatibility.extend(inspect_compatibility(config))
         compatibility.extend(
             _validation_findings(snapshot.validations.get(source_key, {}), source_key)
         )
 
     targets = _target_rows(configs, snapshot, references, state_map, registry_map, registry_ids)
+    # Remove any direct target.entity_id that was eliminated by an indirect exclusion
+    # (e.g. target.exclude.area_id) and is not referenced anywhere else in the item.
+    active_target_entities = {eid for t in targets for eid in t.get("entity_ids", [])}
+    excluded_all = {eid for t in targets for eid in t.get("excluded_entity_ids", [])}
+    for eid in excluded_all - active_target_entities:
+        if eid in non_target_refs:
+            references[eid] = set(non_target_refs[eid])
+        else:
+            references.pop(eid, None)
     compatibility.extend(_target_findings(targets))
+    compatibility.extend(_button_capability_findings(configs, targets, state_map, registry_map))
     entities = [
-        _entity_row(entity_id, references[entity_id], snapshot, state_map, registry_map)
+        _entity_row(entity_id, references[entity_id], snapshot, state_map, registry_map, device_map)
         for entity_id in sorted(references)
     ]
     return entities, targets, _dedupe_findings(compatibility)
@@ -455,8 +797,10 @@ def _analyze_automation(
     state_map: Mapping[str, dict[str, Any]],
     registry_map: Mapping[str, dict[str, Any]],
     registry_ids: Mapping[str, str],
+    device_map: Mapping[str, dict[str, Any]],
     known_domains: set[str],
     latest_traces: Mapping[str, dict[str, Any]],
+    not_triggered_counts: Mapping[str, int],
 ) -> dict[str, Any]:
     attributes = state.get("attributes", {}) if state else {}
     if not isinstance(attributes, dict):
@@ -469,14 +813,29 @@ def _analyze_automation(
         if configuration_available:
             config_hash = _config_fingerprint(configs)
         entities, targets, compatibility = _dependency_analysis(
-            configs, snapshot, state_map, registry_map, registry_ids, known_domains
+            configs,
+            snapshot,
+            state_map,
+            registry_map,
+            registry_ids,
+            device_map,
+            known_domains,
         )
+        repairs = _repair_findings(
+            domain,
+            key if loaded else None,
+            config_id,
+            snapshot.repair_issues,
+        )
+        if repairs:
+            compatibility = _dedupe_findings([*compatibility, *repairs])
     except Exception as exc:
         # Unexpected configuration shapes must not blank the whole report (#39).
         LOG.exception("Unable to analyze %s; other items are unaffected", key)
         entities, targets, compatibility = [], [], [_analysis_failure(exc)]
 
     trace = _trace_info(domain, config_id, latest_traces, snapshot.trace_details)
+    not_triggered_traces = not_triggered_counts.get(f"{domain}:{config_id}", 0) if config_id else 0
     trace_is_issue = bool(
         trace
         and (
@@ -552,6 +911,7 @@ def _analyze_automation(
         "targets": targets,
         "compatibility_issues": compatibility,
         "trace": trace,
+        "not_triggered_traces": not_triggered_traces,
         "warnings": warnings,
         "issue_count": (
             bad_entities
@@ -603,6 +963,11 @@ def build_inspection(snapshot: SourceSnapshot, settings: Settings) -> dict[str, 
         for entry in snapshot.entity_registry
         if isinstance(entry.get("id"), str) and isinstance(entry.get("entity_id"), str)
     }
+    device_map = {
+        str(device["id"]): device
+        for device in snapshot.device_registry
+        if isinstance(device.get("id"), str)
+    }
     known_domains = {
         entity_id.split(".", 1)[0]
         for entity_id in set(state_map) | set(registry_map)
@@ -614,6 +979,7 @@ def build_inspection(snapshot: SourceSnapshot, settings: Settings) -> dict[str, 
             file_by_id.setdefault(automation.config_id, []).append(automation)
 
     latest_traces = _latest_traces(snapshot.traces)
+    not_triggered_counts = _not_triggered_counts(snapshot.traces)
     automations: dict[str, dict[str, Any]] = {}
     scripts: dict[str, dict[str, Any]] = {}
     matched_file_keys: set[str] = set()
@@ -656,8 +1022,10 @@ def build_inspection(snapshot: SourceSnapshot, settings: Settings) -> dict[str, 
             state_map=state_map,
             registry_map=registry_map,
             registry_ids=registry_ids,
+            device_map=device_map,
             known_domains=known_domains,
             latest_traces=latest_traces,
+            not_triggered_counts=not_triggered_counts,
         )
 
     for entity_id, state in sorted(state_map.items()):
@@ -689,8 +1057,10 @@ def build_inspection(snapshot: SourceSnapshot, settings: Settings) -> dict[str, 
             state_map=state_map,
             registry_map=registry_map,
             registry_ids=registry_ids,
+            device_map=device_map,
             known_domains=known_domains,
             latest_traces=latest_traces,
+            not_triggered_counts=not_triggered_counts,
         )
 
     for file_automation in snapshot.file_automations:
@@ -710,8 +1080,10 @@ def build_inspection(snapshot: SourceSnapshot, settings: Settings) -> dict[str, 
             state_map=state_map,
             registry_map=registry_map,
             registry_ids=registry_ids,
+            device_map=device_map,
             known_domains=known_domains,
             latest_traces=latest_traces,
+            not_triggered_counts=not_triggered_counts,
         )
 
     all_referenced = {
@@ -737,12 +1109,7 @@ def build_inspection(snapshot: SourceSnapshot, settings: Settings) -> dict[str, 
         unreferenced_helpers.append(
             {
                 "id": entity_id,
-                "name": (
-                    attributes.get("friendly_name")
-                    or registry.get("name")
-                    or registry.get("original_name")
-                    or entity_id
-                ),
+                "name": _display_name(attributes, registry, device_map, entity_id),
                 "state": value,
                 "status": status,
             }
@@ -758,7 +1125,7 @@ def build_inspection(snapshot: SourceSnapshot, settings: Settings) -> dict[str, 
         if finding["severity"] in {"error", "warning"}
     ]
     unresolved_targets = sum(
-        len(target[field])
+        len(target.get(field, []))
         for item in [*automations.values(), *scripts.values()]
         for target in item["targets"]
         for field in (
@@ -766,6 +1133,10 @@ def build_inspection(snapshot: SourceSnapshot, settings: Settings) -> dict[str, 
             "missing_areas",
             "missing_floors",
             "missing_labels",
+            "missing_excluded_devices",
+            "missing_excluded_areas",
+            "missing_excluded_floors",
+            "missing_excluded_labels",
         )
     )
     trace_failures = sum(
@@ -790,6 +1161,7 @@ def build_inspection(snapshot: SourceSnapshot, settings: Settings) -> dict[str, 
             f"Automation Inspector could not analyze {len(failed_items)} item(s): {listed}. "
             "Other items were inspected normally. Please report this with the App log."
         )
+    active_repairs = sum(1 for issue in snapshot.repair_issues if issue.get("ignored") is not True)
     ha_config = snapshot.home_assistant_config
     return {
         "schema_version": 2,
@@ -799,6 +1171,7 @@ def build_inspection(snapshot: SourceSnapshot, settings: Settings) -> dict[str, 
             "version": ha_config.get("version"),
             "location_name": ha_config.get("location_name"),
             "frontend_url": ha_config.get("external_url") or ha_config.get("internal_url"),
+            "active_repairs": active_repairs,
         },
         "summary": {
             "automations": len(automations),

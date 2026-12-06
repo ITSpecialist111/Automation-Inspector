@@ -822,3 +822,228 @@ def test_summary_counts_all_helpers_and_unreferenced_helpers() -> None:
         "input_boolean.unused",
         "timer.unused",
     ]
+
+
+def test_target_exclude_subtracts_entities_and_reports_missing_excluded_targets() -> None:
+    floor_key = target_key({"floor_id": ["ground"]})
+    exclude_key = target_key({"area_id": ["kitchen", "retired_area"]})
+    config = {
+        "id": "ground_lights",
+        "alias": "Ground floor lights",
+        "actions": [
+            {
+                "action": "light.turn_off",
+                "target": {
+                    "floor_id": "ground",
+                    "exclude": {"area_id": ["kitchen", "retired_area"]},
+                },
+            }
+        ],
+    }
+    snapshot = SourceSnapshot(
+        states=[
+            {
+                "entity_id": "automation.ground_lights",
+                "state": "on",
+                "attributes": {"id": "ground_lights"},
+            },
+            {"entity_id": "light.hallway", "state": "on", "attributes": {}},
+            {"entity_id": "light.kitchen_broken", "state": "unavailable", "attributes": {}},
+        ],
+        home_assistant_config={"version": "2026.12.0"},
+        device_registry=[{"id": "dev-hall", "name_by_user": "Hallway", "name": "Zigbee Dimmer"}],
+        entity_registry=[
+            {"entity_id": "light.hallway", "device_id": "dev-hall", "original_name": "Ceiling"},
+            {"entity_id": "light.kitchen_broken"},
+        ],
+        service_descriptions={
+            "light": {"turn_off": {"target": {"entity": [{"domain": ["light"]}]}}}
+        },
+        automation_configs={"automation.ground_lights": config},
+        target_resolutions={
+            floor_key: {
+                "referenced_entities": ["light.hallway", "light.kitchen_broken"],
+                "primary_entities": ["light.hallway", "light.kitchen_broken"],
+                "missing_devices": [],
+                "missing_areas": [],
+                "missing_floors": [],
+                "missing_labels": [],
+            }
+        },
+        exclude_resolutions={
+            exclude_key: {
+                "referenced_entities": ["light.kitchen_broken"],
+                "missing_devices": [],
+                "missing_areas": ["retired_area"],
+                "missing_floors": [],
+                "missing_labels": [],
+            }
+        },
+    )
+
+    report = build_inspection(snapshot, Settings())
+    item = report["automations"]["automation.ground_lights"]
+
+    assert [(e["id"], e["name"], e["status"]) for e in item["entities"]] == [
+        ("light.hallway", "Hallway Ceiling", "ok")
+    ]
+    assert item["targets"][0]["excluded_entity_ids"] == ["light.kitchen_broken"]
+    assert item["targets"][0]["missing_excluded_areas"] == ["retired_area"]
+    assert [f["code"] for f in item["compatibility_issues"]] == ["missing_excluded_target"]
+    assert report["summary"]["unavailable_entities"] == 0
+    assert report["summary"]["unresolved_targets"] == 1
+
+
+def test_indirect_area_exclude_removes_direct_entity_and_has_entity_name_false() -> None:
+    office_key = target_key({"area_id": ["office"]})
+    config = {
+        "id": "desk_check",
+        "alias": "Desk check",
+        "triggers": [{"trigger": "button.pressed", "target": {"entity_id": "sensor.temperature"}}],
+        "actions": [
+            {
+                "action": "light.turn_off",
+                "target": {
+                    "entity_id": ["light.desk", "light.lobby"],
+                    "exclude": {"area_id": "office"},
+                },
+            }
+        ],
+    }
+    snapshot = SourceSnapshot(
+        states=[
+            {
+                "entity_id": "automation.desk_check",
+                "state": "on",
+                "attributes": {"id": "desk_check"},
+            },
+            {"entity_id": "light.desk", "state": "unavailable", "attributes": {}},
+            {"entity_id": "light.lobby", "state": "on", "attributes": {}},
+            {"entity_id": "sensor.temperature", "state": "21", "attributes": {}},
+        ],
+        home_assistant_config={"version": "2026.12.0"},
+        device_registry=[{"id": "dev-hub", "name": "Hub"}],
+        entity_registry=[
+            {
+                "entity_id": "light.lobby",
+                "device_id": "dev-hub",
+                "original_name": "Lobby Relay",
+                "has_entity_name": False,
+            },
+            {"entity_id": "light.desk"},
+            {"entity_id": "sensor.temperature"},
+        ],
+        automation_configs={"automation.desk_check": config},
+        exclude_resolutions={
+            office_key: {
+                "referenced_entities": ["light.desk"],
+                "missing_devices": [],
+                "missing_areas": [],
+                "missing_floors": [],
+                "missing_labels": [],
+            }
+        },
+    )
+
+    report = build_inspection(snapshot, Settings())
+    item = report["automations"]["automation.desk_check"]
+
+    assert [(e["id"], e["name"]) for e in item["entities"]] == [
+        ("light.lobby", "Lobby Relay"),
+        ("sensor.temperature", "sensor.temperature"),
+    ]
+    assert [f["code"] for f in item["compatibility_issues"]] == ["incompatible_button_target"]
+
+
+def test_ha_2026_12_button_capabilities_repairs_and_trace_links() -> None:
+    config = {
+        "id": "wall_remote",
+        "alias": "Wall remote hold",
+        "triggers": [
+            {"trigger": "button.held", "target": {"entity_id": "button.doorbell"}},
+            {
+                "trigger": "button.pressed",
+                "target": {"entity_id": "event.single_only"},
+                "options": {"press_count": 2},
+            },
+        ],
+        "actions": [{"action": "script.child_helper"}],
+    }
+    snapshot = SourceSnapshot(
+        states=[
+            {
+                "entity_id": "automation.wall_remote",
+                "state": "on",
+                "attributes": {"id": "wall_remote"},
+            },
+            {
+                "entity_id": "button.doorbell",
+                "state": "2026-12-06T10:00:00+00:00",
+                "attributes": {},
+            },
+            {
+                "entity_id": "event.single_only",
+                "state": "2026-12-06T10:00:00+00:00",
+                "attributes": {"device_class": "button", "event_types": ["single_press"]},
+            },
+        ],
+        home_assistant_config={"version": "2026.12.0"},
+        automation_configs={"automation.wall_remote": config},
+        repair_issues=[
+            {
+                "domain": "automation",
+                "issue_id": "wall_remote_deprecated",
+                "severity": "warning",
+                "ignored": False,
+                "translation_key": "deprecated_trigger",
+                "translation_placeholders": {"entity_id": "automation.wall_remote"},
+                "breaks_in_ha_version": "2027.5.0",
+                "learn_more_url": "https://www.home-assistant.io/blog/2026/12/02/release-202612/",
+            }
+        ],
+        traces=[
+            {
+                "domain": "automation",
+                "item_id": "wall_remote",
+                "run_id": "nt-1",
+                "not_triggered": True,
+                "timestamp": {"start": "2026-12-06T09:00:00+00:00"},
+            },
+            {
+                "domain": "automation",
+                "item_id": "wall_remote",
+                "run_id": "run-ok",
+                "state": "stopped",
+                "script_execution": "error",
+                "error": "Child failed",
+                "timestamp": {"start": "2026-12-06T10:05:00+00:00"},
+            },
+        ],
+        trace_details={
+            "automation:wall_remote": {
+                "trace": {
+                    "action/0": [
+                        {
+                            "child_id": {
+                                "domain": "script",
+                                "item_id": "child_helper",
+                                "run_id": "child-run-1",
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+    )
+
+    report = build_inspection(snapshot, Settings())
+    item = report["automations"]["automation.wall_remote"]
+    codes = [finding["code"] for finding in item["compatibility_issues"]]
+
+    assert codes.count("incompatible_button_target") == 2
+    assert "ha_repair_issue" in codes
+    assert report["home_assistant"]["active_repairs"] == 1
+    assert item["not_triggered_traces"] == 1
+    assert item["trace"]["child_runs"] == [
+        {"domain": "script", "item_id": "child_helper", "run_id": "child-run-1"}
+    ]

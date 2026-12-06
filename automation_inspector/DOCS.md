@@ -29,7 +29,9 @@ Select an automation or script row to expand dependency sources, target expansio
 
 Registered services, including legacy notify services and notify groups, are shown as available when used as service values. Explicit entity targets and template state lookups still require real entities.
 
-Action targets using `entity_id: all` or `entity_id: none` appear as **Entities** chips and do not add dependencies. Entity registry IDs in targets are resolved to their entity IDs; an unknown registry ID is reported as **Missing**.
+Action targets using `entity_id: all` or `entity_id: none` appear as **Entities** chips and do not add dependencies. Entity registry IDs in targets are resolved to their entity IDs; an unknown registry ID is reported as **Missing**. Home Assistant `target.exclude` blocks subtract excluded entities, devices, areas, floors, and labels from the resolved target instead of reporting them as dependencies, and appear as **Exclude** chips in the **Targets** panel.
+
+Active Home Assistant Repairs (`repairs/list_issues`) that reference an automation or script appear in **Validation & compatibility**, and **Source & execution** shows retained non-firing trigger evaluation counts (`not_triggered`) and links to child script or automation traces when present.
 
 ## Ignoring known findings
 

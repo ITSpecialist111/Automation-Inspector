@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from jinja2 import Environment, TemplateSyntaxError, nodes
@@ -13,19 +13,21 @@ from jinja2 import Environment, TemplateSyntaxError, nodes
 # Case-aware boundaries keep mixed-case text from yielding truncated fragments.
 ENTITY_ID_RE = re.compile(r"(?<![A-Za-z0-9_])([a-z_][a-z0-9_]*\.[a-z0-9_]+)(?![A-Za-z0-9_.])")
 TEMPLATE_ENTITY_RE = re.compile(
-    r"(?:states|is_state|is_state_attr|state_attr|expand|has_value)\s*\(\s*['\"]"
-    r"([a-z_][a-z0-9_]*\.[a-z0-9_]+)['\"]"
+    r"(?:states|is_state|is_state_attr|state_attr|expand|has_value|entity_name|state_translated)"
+    r"\s*\(\s*['\"]([a-z_][a-z0-9_]*\.[a-z0-9_]+)['\"]"
 )
 TEMPLATE_ENVIRONMENT = Environment(
     autoescape=True, extensions=["jinja2.ext.loopcontrols", "jinja2.ext.do"]
 )
 TEMPLATE_ENTITY_FUNCTIONS = {
-    "states",
+    "entity_name",
+    "expand",
+    "has_value",
     "is_state",
     "is_state_attr",
     "state_attr",
-    "expand",
-    "has_value",
+    "state_translated",
+    "states",
 }
 
 TARGET_KEYS = ("entity_id", "device_id", "area_id", "floor_id", "label_id")
@@ -49,6 +51,7 @@ ENTITY_VALUE_KEYS = {
 
 STANDARD_DOMAINS = frozenset(
     {
+        "ai_task",
         "air_quality",
         "alarm_control_panel",
         "assist_satellite",
@@ -89,15 +92,19 @@ STANDARD_DOMAINS = frozenset(
         "select",
         "sensor",
         "siren",
+        "stt",
         "sun",
         "switch",
         "text",
         "time",
         "timer",
+        "timer_list",
         "todo",
+        "tts",
         "update",
         "vacuum",
         "valve",
+        "wake_word",
         "water_heater",
         "weather",
         "zone",
@@ -244,7 +251,8 @@ class TargetUse:
 
     ``target`` holds only static selectors accepted by ``extract_from_target``.
     Registry entry IDs and Home Assistant's ``all``/``none`` entity selectors are
-    kept separately because that command rejects them.
+    kept separately because that command rejects them. ``exclude_target`` mirrors
+    the same split for Home Assistant 2026.11+ ``target.exclude`` blocks.
     """
 
     path: str
@@ -254,10 +262,30 @@ class TargetUse:
     dynamic_target: dict[str, list[str]]
     entity_registry_ids: tuple[str, ...] = ()
     entity_match: str | None = None
+    exclude_target: dict[str, list[str]] = field(default_factory=dict)
+    exclude_dynamic_target: dict[str, list[str]] = field(default_factory=dict)
+    exclude_entity_registry_ids: tuple[str, ...] = ()
+    exclude_entity_match: str | None = None
 
     @property
     def key(self) -> str:
         return target_key(self.target)
+
+    @property
+    def exclude_key(self) -> str:
+        return target_key(self.exclude_target)
+
+
+def _split_target_block(
+    raw_block: Any,
+) -> tuple[dict[str, list[str]], dict[str, list[str]], tuple[str, ...], str | None]:
+    normalized = normalize_target(raw_block)
+    static_target, dynamic_target = _partition_target(normalized)
+    entity_ids, registry_ids, entity_match = _classify_target_entities(
+        static_target.pop("entity_id", [])
+    )
+    target = {"entity_id": entity_ids, **static_target} if entity_ids else static_target
+    return target, dynamic_target, registry_ids, entity_match
 
 
 def iter_target_uses(config: dict[str, Any]) -> list[TargetUse]:
@@ -272,12 +300,15 @@ def iter_target_uses(config: dict[str, Any]) -> list[TargetUse]:
         if not isinstance(value, dict):
             return
 
-        normalized_target = normalize_target(value.get("target"))
-        static_target, dynamic_target = _partition_target(normalized_target)
-        entity_ids, registry_ids, entity_match = _classify_target_entities(
-            static_target.pop("entity_id", [])
-        )
-        target = {"entity_id": entity_ids, **static_target} if entity_ids else static_target
+        raw_target = value.get("target")
+        target, dynamic_target, registry_ids, entity_match = _split_target_block(raw_target)
+        raw_exclude = raw_target.get("exclude") if isinstance(raw_target, dict) else None
+        (
+            exclude_target,
+            exclude_dynamic_target,
+            exclude_registry_ids,
+            exclude_entity_match,
+        ) = _split_target_block(raw_exclude)
         if target or dynamic_target or registry_ids or entity_match:
             if isinstance(value.get("trigger", value.get("platform")), str):
                 kind = "trigger"
@@ -300,6 +331,10 @@ def iter_target_uses(config: dict[str, Any]) -> list[TargetUse]:
                     dynamic_target,
                     registry_ids,
                     entity_match,
+                    exclude_target,
+                    exclude_dynamic_target,
+                    exclude_registry_ids,
+                    exclude_entity_match,
                 )
             )
 
@@ -321,7 +356,7 @@ def collect_entity_references(
     def add(entity_id: str, source: str) -> None:
         references.setdefault(entity_id, set()).add(source)
 
-    def scan_string(value: str, key: str | None) -> None:
+    def scan_string(value: str, key: str | None, excluded: frozenset[str] = frozenset()) -> None:
         if key in {"description", "event_type"}:
             return
         exact = ENTITY_ID_RE.fullmatch(value.strip())
@@ -331,30 +366,63 @@ def collect_entity_references(
         if templated:
             candidates, explicit = _template_references(value)
             for entity_id in candidates:
+                if entity_id in excluded:
+                    continue
                 if entity_id in explicit or entity_id.split(".", 1)[0] in domains:
                     add(entity_id, "template" if entity_id in explicit else "template_value")
             return
         explicit_key = key in ENTITY_VALUE_KEYS and not templated
         # Home Assistant lowercases entity IDs in explicit entity fields (cv.entity_id).
         for entity_id in ENTITY_ID_RE.findall(value.lower() if explicit_key else value):
+            if entity_id in excluded:
+                continue
             domain = entity_id.split(".", 1)[0]
             if explicit_key or domain in domains:
                 add(entity_id, "explicit" if explicit_key else "configuration")
 
-    def walk(value: Any, key: str | None = None) -> None:
+    def walk(
+        value: Any,
+        key: str | None = None,
+        excluded: frozenset[str] = frozenset(),
+    ) -> None:
         if isinstance(value, str):
-            scan_string(value, key)
+            scan_string(value, key, excluded)
             return
         if isinstance(value, list):
             for item in value:
-                walk(item, key)
+                walk(item, key, excluded)
             return
         if isinstance(value, dict):
+            if key == "target":
+                raw_exclude = value.get("exclude")
+                exclude_target, exclude_dynamic, _, exclude_match = _split_target_block(raw_exclude)
+                local_excluded = (
+                    frozenset(exclude_target.get("entity_id", []))
+                    if exclude_match != ENTITY_MATCH_ALL
+                    else frozenset()
+                )
+                for dyn_values in exclude_dynamic.values():
+                    for dyn_val in dyn_values:
+                        scan_string(dyn_val, None)
+                for child_key, child in value.items():
+                    if str(child_key) == "exclude":
+                        continue
+                    if str(child_key) == "entity_id" and exclude_match == ENTITY_MATCH_ALL:
+                        for raw_item in _as_strings(child):
+                            if _is_template(raw_item):
+                                scan_string(raw_item, "entity_id")
+                        continue
+                    walk(child, str(child_key), local_excluded)
+                return
             for child_key, child in value.items():
-                walk(child, str(child_key))
+                walk(child, str(child_key), excluded)
 
     walk(_runtime_config(config))
     for target in iter_target_uses(config):
+        if target.exclude_entity_match == ENTITY_MATCH_ALL:
+            continue
+        excluded_entities = set(target.exclude_target.get("entity_id", []))
         for entity_id in target.target.get("entity_id", []):
-            add(entity_id, f"{target.kind}_target")
+            if entity_id not in excluded_entities:
+                add(entity_id, f"{target.kind}_target")
     return references
