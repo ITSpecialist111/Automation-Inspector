@@ -67,9 +67,11 @@ class SourceSnapshot:
     condition_descriptions: dict[str, dict[str, Any]] = field(default_factory=dict)
     service_descriptions: dict[str, dict[str, Any]] = field(default_factory=dict)
     target_resolutions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    exclude_resolutions: dict[str, dict[str, Any]] = field(default_factory=dict)
     validations: dict[str, dict[str, Any]] = field(default_factory=dict)
     traces: list[dict[str, Any]] = field(default_factory=list)
     trace_details: dict[str, dict[str, Any]] = field(default_factory=dict)
+    repair_issues: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
 
@@ -190,6 +192,19 @@ def _dict_result(
     return {}
 
 
+def _repairs_result(
+    results: Mapping[str, CommandResult], warnings: list[str]
+) -> list[dict[str, Any]]:
+    response = results.get("repairs")
+    if response and response.success and isinstance(response.result, dict):
+        issues = response.result.get("issues", [])
+        if isinstance(issues, list):
+            return [item for item in issues if isinstance(item, dict)]
+    if response and response.error and not response.error.startswith("unknown_command"):
+        warnings.append(f"Repairs unavailable: {response.error}")
+    return []
+
+
 def _validation_request(config: Mapping[str, Any]) -> dict[str, Any] | None:
     request: dict[str, Any] = {"type": "validate_config"}
     for plural, singular in (
@@ -286,6 +301,7 @@ class HomeAssistantClient:
                     "label_registry": {"type": "config/label_registry/list"},
                     "entity_sources": {"type": "entity/source"},
                     "services": {"type": "get_services"},
+                    "repairs": {"type": "repairs/list_issues"},
                     "automation_traces": {"type": "trace/list", "domain": "automation"},
                     "script_traces": {"type": "trace/list", "domain": "script"},
                 }
@@ -376,10 +392,13 @@ class HomeAssistantClient:
             )
 
             targets: dict[str, dict[str, list[str]]] = {}
+            exclude_targets: dict[str, dict[str, list[str]]] = {}
             for config in configs_for_analysis.values():
                 for use in iter_target_uses(config):
                     if use.target:
                         targets.setdefault(use.key, use.target)
+                    if use.exclude_target:
+                        exclude_targets.setdefault(use.exclude_key, use.exclude_target)
 
             detail_requests: dict[str, dict[str, Any]] = {}
             for key, target in targets.items():
@@ -394,6 +413,13 @@ class HomeAssistantClient:
                     "target": target,
                     "expand_group": True,
                     "primary_entities_only": True,
+                }
+            for key, target in exclude_targets.items():
+                detail_requests[f"target_exclude:{key}"] = {
+                    "type": "extract_from_target",
+                    "target": target,
+                    "expand_group": True,
+                    "primary_entities_only": False,
                 }
             for key, config in configs_for_analysis.items():
                 request = _validation_request(config)
@@ -433,16 +459,19 @@ class HomeAssistantClient:
             )
 
             target_resolutions: dict[str, dict[str, Any]] = {}
+            exclude_resolutions: dict[str, dict[str, Any]] = {}
             primary_target_entities: dict[str, list[str]] = {}
             validations: dict[str, dict[str, Any]] = {}
             trace_details: dict[str, dict[str, Any]] = {}
             for name, response in detail_results.items():
                 if not response.success or not isinstance(response.result, dict):
-                    if name.startswith(("target_all:", "target_primary:")):
+                    if name.startswith(("target_all:", "target_primary:", "target_exclude:")):
                         warnings.append(f"Target resolution failed: {response.error}")
                     continue
                 if name.startswith("target_all:"):
                     target_resolutions[name.removeprefix("target_all:")] = response.result
+                elif name.startswith("target_exclude:"):
+                    exclude_resolutions[name.removeprefix("target_exclude:")] = response.result
                 elif name.startswith("target_primary:"):
                     key = name.removeprefix("target_primary:")
                     entities = response.result.get("referenced_entities", [])
@@ -475,8 +504,10 @@ class HomeAssistantClient:
                 condition_descriptions=condition_descriptions,
                 service_descriptions=_dict_result(base_results, "services", warnings),
                 target_resolutions=target_resolutions,
+                exclude_resolutions=exclude_resolutions,
                 validations=validations,
                 traces=traces,
                 trace_details=trace_details,
+                repair_issues=_repairs_result(base_results, warnings),
                 warnings=list(dict.fromkeys(warnings)),
             )

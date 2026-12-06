@@ -12,6 +12,10 @@ updates:
     directory: /automation_inspector
     schedule:
       interval: monthly
+    ignore:
+      - dependency-name: python
+        versions:
+          - ">= 3.15"
   - package-ecosystem: github-actions
     directory: /
     schedule:

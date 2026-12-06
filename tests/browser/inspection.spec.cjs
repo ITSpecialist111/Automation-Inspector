@@ -374,3 +374,61 @@ test("content and controls fit narrow, tablet, and wide screens", async ({ page 
     expect(layout, `Layout at ${width}px`).toEqual({ overflow: false, clippedSelects: [] });
   }
 });
+
+test("renders HA 2026.12 target exclusions, trace evaluations, child traces, and contributor docs links", async ({ page }) => {
+  await replaceReport(page, (report) => {
+    const item = report.automations["automation.evening_lights"];
+    item.targets = [
+      {
+        path: "$.actions[0].target",
+        kind: "action",
+        component: "light.turn_off",
+        entity_ids: ["light.living_room"],
+        floor_ids: ["ground_floor"],
+        excluded_area_ids: ["scullery"],
+        excluded_entity_ids: ["light.hallway"],
+        missing_excluded_areas: ["old_pantry"],
+      },
+    ];
+    item.not_triggered_traces = 2;
+    item.trace = {
+      run_id: "run-12",
+      state: "stopped",
+      script_execution: "finished",
+      template_errors: [],
+      child_runs: [{ domain: "script", item_id: "good_night", run_id: "child-1" }],
+    };
+    item.compatibility_issues = [
+      {
+        code: "ha_repair_issue",
+        severity: "warning",
+        path: "$",
+        message: "Active Home Assistant Repair (automation): deprecated button event.",
+        docs_url: "https://contributors.home-assistant.io/blog/2026/11/09/button-event-types-revised/",
+      },
+    ];
+  });
+  await page.goto("/");
+  await page.locator("#search-input").fill("scullery");
+  await expect(page.locator(".automation-card")).toHaveCount(1);
+  const card = page.locator('[data-item-key="automation.evening_lights"]');
+  await card.locator("summary").click();
+  await expect(card.locator(".target-chip")).toContainText([
+    "Entity: light.living_room",
+    "Floor: ground_floor",
+    "Exclude entity: light.hallway",
+    "Exclude area: scullery",
+    "Missing excluded area: old_pantry",
+  ]);
+  await expect(card.locator(".trace-list")).toContainText("Non-firing trigger evaluations retained: 2");
+  await expect(card.getByRole("link", { name: "script.good_night", exact: true })).toHaveAttribute(
+    "href",
+    /\/config\/script\/trace\/good_night\?run_id=child-1$/,
+  );
+  await expect(card.getByRole("link", { name: "Learn more", exact: true })).toHaveAttribute(
+    "href",
+    "https://contributors.home-assistant.io/blog/2026/11/09/button-event-types-revised/",
+  );
+  const axe = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa"]).analyze();
+  expect(axe.violations).toEqual([]);
+});

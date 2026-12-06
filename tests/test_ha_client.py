@@ -112,6 +112,22 @@ async def test_home_assistant_client_fetches_complete_websocket_snapshot() -> No
                     result = {"sensor.kitchen_battery": {"domain": "mobile_app"}}
                 elif request_type == "get_services":
                     result = {"light": {"turn_on": {"target": {"entity": [{"domain": ["light"]}]}}}}
+                elif request_type == "repairs/list_issues":
+                    result = {
+                        "issues": [
+                            {
+                                "domain": "automation",
+                                "issue_id": "automation.websocket_automation_deprecated",
+                                "severity": "warning",
+                                "ignored": False,
+                                "translation_key": "deprecated_syntax",
+                                "translation_placeholders": {
+                                    "entity_id": "automation.websocket_automation"
+                                },
+                                "breaks_in_ha_version": "2027.5.0",
+                            }
+                        ]
+                    }
                 elif request_type == "trace/list":
                     if request["domain"] == "automation":
                         result = [
@@ -254,6 +270,8 @@ async def test_home_assistant_client_fetches_complete_websocket_snapshot() -> No
     assert "unsubscribe_events" in received_types
     assert "script/config" in received_types
     assert "trace/get" in received_types
+    assert "repairs/list_issues" in received_types
+    assert len(snapshot.repair_issues) == 1
     assert resolved_targets == [
         {"area_id": ["kitchen"]},
         {"area_id": ["kitchen"]},

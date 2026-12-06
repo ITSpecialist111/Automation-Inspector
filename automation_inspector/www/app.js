@@ -148,7 +148,12 @@ function safeDocsUrl(value) {
   if (!value) return null;
   try {
     const url = new URL(value);
-    if (url.protocol === "https:" && url.hostname === "www.home-assistant.io") {
+    const allowedHosts = new Set([
+      "www.home-assistant.io",
+      "contributors.home-assistant.io",
+      "developers.home-assistant.io",
+    ]);
+    if (url.protocol === "https:" && allowedHosts.has(url.hostname)) {
       return url.href;
     }
   } catch (_error) {
@@ -227,7 +232,16 @@ const METRIC_SCOPES = {
   script: "Scripts",
   ignored: "Items with ignores",
 };
-const TARGET_GAP_FIELDS = ["missing_devices", "missing_areas", "missing_floors", "missing_labels"];
+const TARGET_GAP_FIELDS = [
+  "missing_devices",
+  "missing_areas",
+  "missing_floors",
+  "missing_labels",
+  "missing_excluded_devices",
+  "missing_excluded_areas",
+  "missing_excluded_floors",
+  "missing_excluded_labels",
+];
 
 function traceFailed(trace) {
   return Boolean(
@@ -382,7 +396,13 @@ function automationSearchText(key, info) {
       ...(target.area_ids || []),
       ...(target.floor_ids || []),
       ...(target.label_ids || []),
+      ...(target.excluded_entity_ids || []),
+      ...(target.excluded_device_ids || []),
+      ...(target.excluded_area_ids || []),
+      ...(target.excluded_floor_ids || []),
+      ...(target.excluded_label_ids || []),
       ...Object.values(target.dynamic_target || {}).flat(),
+      ...Object.values(target.dynamic_exclude_target || {}).flat(),
     );
   });
   return parts.filter(Boolean).join(" ").toLocaleLowerCase();
@@ -634,10 +654,26 @@ function targetsPanel(info) {
     appendTargetChips(chips, "Runtime area", dynamic.area_id, "dynamic");
     appendTargetChips(chips, "Runtime floor", dynamic.floor_id, "dynamic");
     appendTargetChips(chips, "Runtime label", dynamic.label_id, "dynamic");
+    appendTargetChips(chips, "Exclude entity", target.excluded_entity_ids);
+    appendTargetChips(chips, "Exclude entities", target.excluded_entity_match ? [target.excluded_entity_match] : []);
+    appendTargetChips(chips, "Exclude device", target.excluded_device_ids);
+    appendTargetChips(chips, "Exclude area", target.excluded_area_ids);
+    appendTargetChips(chips, "Exclude floor", target.excluded_floor_ids);
+    appendTargetChips(chips, "Exclude label", target.excluded_label_ids);
+    const dynamicExclude = target.dynamic_exclude_target || {};
+    appendTargetChips(chips, "Runtime exclude entity", dynamicExclude.entity_id, "dynamic");
+    appendTargetChips(chips, "Runtime exclude device", dynamicExclude.device_id, "dynamic");
+    appendTargetChips(chips, "Runtime exclude area", dynamicExclude.area_id, "dynamic");
+    appendTargetChips(chips, "Runtime exclude floor", dynamicExclude.floor_id, "dynamic");
+    appendTargetChips(chips, "Runtime exclude label", dynamicExclude.label_id, "dynamic");
     appendTargetChips(chips, "Missing device", target.missing_devices, "missing");
     appendTargetChips(chips, "Missing area", target.missing_areas, "missing");
     appendTargetChips(chips, "Missing floor", target.missing_floors, "missing");
     appendTargetChips(chips, "Missing label", target.missing_labels, "missing");
+    appendTargetChips(chips, "Missing excluded device", target.missing_excluded_devices, "missing");
+    appendTargetChips(chips, "Missing excluded area", target.missing_excluded_areas, "missing");
+    appendTargetChips(chips, "Missing excluded floor", target.missing_excluded_floors, "missing");
+    appendTargetChips(chips, "Missing excluded label", target.missing_excluded_labels, "missing");
     if (!chips.childElementCount) {
       chips.append(create("span", { className: "section-note", text: "No matching entities." }));
     }
@@ -649,7 +685,7 @@ function targetsPanel(info) {
 }
 
 function diagnosticsPanel(info) {
-  if (!info.trace && !(info.warnings || []).length && !info.mode && !info.config_id && !info.state && !info.configuration_source) return null;
+  if (!info.trace && !info.not_triggered_traces && !(info.warnings || []).length && !info.mode && !info.config_id && !info.state && !info.configuration_source) return null;
   const panel = detailPanel("Source & execution", "full-width");
   const list = create("ul", { className: "trace-list" });
   if (info.state) list.append(create("li", { className: "trace-line", text: `Home Assistant state: ${info.state}` }));
@@ -664,6 +700,12 @@ function diagnosticsPanel(info) {
   }
   if (info.restored === true) list.append(create("li", { className: "trace-line", text: "Restored placeholder: Yes" }));
   if (info.mode) list.append(create("li", { className: "trace-line", text: `Mode: ${info.mode}` }));
+  if (Number(info.not_triggered_traces) > 0) {
+    list.append(create("li", {
+      className: "trace-line",
+      text: `Non-firing trigger evaluations retained: ${info.not_triggered_traces}`,
+    }));
+  }
   if (info.trace) {
     const hasError = traceFailed(info.trace);
     const summary = create("li", { className: `trace-line${hasError ? " error" : ""}` });
@@ -677,6 +719,26 @@ function diagnosticsPanel(info) {
     list.append(summary);
     (info.trace.template_errors || []).forEach((error) => {
       list.append(create("li", { className: "trace-line error", text: `Template: ${error}` }));
+    });
+    const childRuns = info.trace.child_runs || [];
+    const childCounts = countBy(childRuns.map((child) => `${child.domain}.${child.item_id}`));
+    childRuns.forEach((child) => {
+      const childDomain = child.domain === "script" ? "script" : "automation";
+      const childKey = `${childDomain}.${child.item_id}`;
+      const label = (childCounts.get(childKey) || 0) > 1 && child.run_id
+        ? `${childKey} (${String(child.run_id).slice(0, 8)})`
+        : childKey;
+      const runQuery = child.run_id ? `?run_id=${encodeURIComponent(child.run_id)}` : "";
+      const childRow = create("li", { className: "trace-line" });
+      childRow.append(
+        create("span", { text: "Child trace: " }),
+        link(
+          label,
+          homeAssistantUrl(`/config/${childDomain}/trace/${encodeURIComponent(child.item_id)}${runQuery}`),
+          "finding-path",
+        ),
+      );
+      list.append(childRow);
     });
   }
   (info.warnings || []).forEach((warning) => {
