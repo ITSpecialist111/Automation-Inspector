@@ -2,8 +2,8 @@
 
 anyio==4.16.0
 httpx==0.29.0
-mypy==2.4.1
+mypy==2.5.0
 pytest==9.2.0
 pytest-cov==7.1.0
-ruff==0.17.6
-types-PyYAML==6.0.12.20261122
+ruff==0.17.8
+types-PyYAML==6.0.12.20261226
